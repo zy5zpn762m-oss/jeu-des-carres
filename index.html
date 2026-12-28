@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jeu des carrés</title>
+<style>
+  body { font-family: sans-serif; text-align: center; background: #f4f1ea; margin: 0; padding: 16px; }
+  h1 { margin: 0 0 8px; }
+  #scores { font-size: 22px; margin: 8px 0; }
+  #tour { font-size: 20px; margin-bottom: 8px; font-weight: bold; min-height: 28px; }
+  canvas { background: #fff; border: 2px solid #333; border-radius: 8px; width: 95vw; max-width: 720px; height: auto; touch-action: manipulation; }
+  button { font-size: 18px; padding: 8px 16px; margin: 6px 4px; cursor: pointer; border-radius: 8px; border: 2px solid #333; background: #fff; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  select { font-size: 16px; padding: 4px; margin: 0 8px 0 2px; }
+  input#code { font-size: 18px; padding: 8px; text-transform: uppercase; }
+  #etat { min-height: 20px; margin-top: 4px; }
+  button.actif { background: #333; color: #fff; }
+  .j1 { color: #d62828; }
+  .j2 { color: #1d6fd6; }
+  .ligne { margin: 6px 0; }
+</style>
+</head>
+<body>
+<h1>Jeu des carrés</h1>
+
+<div class="ligne">Adversaire :
+  <button id="btn2" class="actif">Humain</button>
+  <button id="btnIA">Ordinateur</button>
+</div>
+<div class="ligne">En ligne :
+  <button id="creer">Créer une partie</button>
+  <input id="code" maxlength="5" size="7" placeholder="Code" autocomplete="off">
+  <button id="rejoindre">Rejoindre</button>
+  <div id="etat"></div>
+</div>
+<div class="ligne">Taille :
+  <button class="taille actif" data-n="6">6 x 6</button>
+  <button class="taille" data-n="12">12 x 12</button>
+  <button class="taille" data-n="24">24 x 24</button>
+</div>
+
+<div class="ligne">
+  <label>Niveau <select id="niveau"><option value="1">Facile</option><option value="2" selected>Moyen</option><option value="3">Difficile</option></select></label>
+  <label>Objectif <select id="objectif"><option value="0">Grille pleine</option><option value="5">5 points</option><option value="10">10 points</option><option value="20">20 points</option></select></label>
+  <label><input type="checkbox" id="grands"> Grands carrés</label>
+</div>
+<div id="victoires"></div>
+<div id="scores"></div>
+<div id="tour"></div>
+<canvas id="c" width="720" height="720"></canvas><br>
+<button id="annuler">Annuler</button>
+<button id="rejouer">Nouvelle partie</button>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const TAILLE_CANVAS = 720;
+const COULEURS = ['#d62828', '#1d6fd6'];
+const NOMS = ['Rouge', 'Bleu'];
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+let N = 6, marge, pas, grille, joueur, scores, carres, fini, modeIA = false, ordiJoue = false;
+let coups = [], minuteur, minuteurEclat, eclat = [];
+let niveau = 2, objectif = 0, grands = false;
+let premier = 0, victoires = [0, 0], gagnant = -1;
+
+// Jeu en ligne : role 0 = créateur (Rouge), 1 = invité (Bleu), null = hors ligne
+let peer = null, conn = null, role = null, partie = 0;
+const PREFIXE = 'jeu-des-carres-';
+const el = id => document.getElementById(id);
+const connecte = () => conn !== null && conn.open;
+const etat = texte => { el('etat').textContent = texte; };
+
+function envoyerPartie() {
+  if (role === 0 && connecte()) conn.send({t: 'partie', partie, N, objectif, grands, premier, victoires});
+}
+
+function reglages() {
+  const invite = role === 1;
+  for (const id of ['objectif', 'grands', 'rejouer']) el(id).disabled = invite;
+  el('niveau').disabled = role !== null;
+  document.querySelectorAll('.taille').forEach(b => {
+    b.disabled = invite;
+    b.classList[Number(b.dataset.n) === N ? 'add' : 'remove']('actif');
+  });
+}
+
+function quitter(message) {
+  const ancien = peer;
+  peer = null; conn = null; role = null;
+  if (ancien) ancien.destroy();
+  etat(message || '');
+  reglages();
+}
+
+function brancher(c) {
+  conn = c;
+  c.on('open', () => {
+    if (conn !== c) return;
+    etat(role === 0 ? 'Ami connecté. Tu es Rouge.' : 'Connecté. Tu es Bleu.');
+    if (role === 0) { victoires = [0, 0]; premier = 0; init(); }
+  });
+  c.on('data', m => { if (conn === c) recevoir(m); });
+  c.on('close', () => { if (conn === c) { quitter('Ton ami a quitté la partie.'); init(); } });
+}
+
+function recevoir(m) {
+  if (role === 1 && m.t === 'partie') {
+    ({partie, N, objectif, grands, premier} = m);
+    victoires = m.victoires.slice();
+    el('objectif').value = objectif;
+    el('grands').checked = grands;
+    reglages();
+    init();
+  } else if (m.t === 'coup' && m.partie === partie && !fini && joueur !== role &&
+             grille[m.y] && grille[m.y][m.x] === -1) {
+    jouerCoup(m.x, m.y);
+  }
+}
+
+function enLigne(creation) {
+  if (typeof Peer === 'undefined') { etat('Le module en ligne n’a pas pu se charger.'); return; }
+  const code = creation
+    ? Array.from({length: 5}, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 31)]).join('')
+    : el('code').value.trim().toUpperCase();
+  if (code.length !== 5) { etat('Entre le code à 5 caractères de ton ami.'); return; }
+  quitter();
+  modeIA = false;
+  el('btnIA').classList.remove('actif');
+  el('btn2').classList.remove('actif');
+  role = creation ? 0 : 1;
+  victoires = [0, 0]; premier = 0;
+  reglages();
+  etat('Connexion…');
+  const p = peer = creation ? new Peer(PREFIXE + code) : new Peer();
+  p.on('open', () => {
+    if (peer !== p) return;
+    if (creation) etat('Code à donner à ton ami : ' + code + ' (en attente)');
+    else brancher(p.connect(PREFIXE + code, {reliable: true}));
+  });
+  p.on('connection', c => {
+    if (peer !== p) return;
+    if (conn) c.on('open', () => c.close());  // la partie est déjà complète
+    else brancher(c);
+  });
+  p.on('error', e => {
+    if (peer !== p) return;
+    quitter(e.type === 'peer-unavailable' ? 'Aucune partie avec ce code.' : 'Connexion impossible (' + e.type + ').');
+    init();
+  });
+  init();
+}
+
+function init() {
+  if (role === 0) partie++;
+  clearTimeout(minuteur);
+  coups = [];
+  marge = TAILLE_CANVAS / (N + 1) / 1.0;
+  pas = (TAILLE_CANVAS - 2 * marge) / (N - 1);
+  grille = Array.from({length: N}, () => Array(N).fill(-1));
+  joueur = premier;
+  gagnant = -1;
+  eclat = [];
+  scores = [0, 0];
+  carres = [];
+  fini = false;
+  ordiJoue = false;
+  dessiner();
+  lancerOrdi();
+  envoyerPartie();
+}
+
+function lancerOrdi() {
+  if (!fini && modeIA && joueur === 1) {
+    ordiJoue = true;
+    minuteur = setTimeout(coupOrdi, 400);
+  }
+}
+
+// Ajoute les carrés formés par le point (x, y). Un grand carré vaut la longueur de son côté.
+function marquer(x, y, j) {
+  const nouveaux = nouveauxCarres(x, y, j);
+  for (const pts of nouveaux) {
+    carres.push({pts, j});
+    scores[j] += pts[1][0] - pts[0][0];
+  }
+  return nouveaux;
+}
+
+// Les carrés droits dont (x, y) est un coin
+function carresAutour(x, y) {
+  const liste = [], max = grands ? N - 1 : 1;
+  for (let k = 1; k <= max; k++) {
+    for (const [cx, cy] of [[x, y], [x - k, y], [x, y - k], [x - k, y - k]]) {
+      if (cx < 0 || cy < 0 || cx + k >= N || cy + k >= N) continue;
+      liste.push([[cx, cy], [cx + k, cy], [cx + k, cy + k], [cx, cy + k]]);
+    }
+  }
+  return liste;
+}
+
+function nouveauxCarres(x, y, j) {
+  return carresAutour(x, y).filter(c => c.every(([a, b]) => grille[b][a] === j));
+}
+
+function jouerCoup(x, y) {
+  grille[y][x] = joueur;
+  coups.push([x, y, joueur]);
+  eclat = marquer(x, y, joueur);
+  const plein = grille.every(l => l.every(v => v !== -1));
+  if (plein || (objectif && scores[joueur] >= objectif)) {
+    fini = true;
+    if (scores[0] !== scores[1]) {
+      gagnant = scores[0] > scores[1] ? 0 : 1;
+      victoires[gagnant]++;
+    }
+  } else joueur = 1 - joueur;
+  dessiner();
+  clearTimeout(minuteurEclat);
+  if (eclat.length) minuteurEclat = setTimeout(() => { eclat = []; dessiner(); }, 700);
+  lancerOrdi();
+}
+
+// Nombre de cases où le joueur j pourrait fermer un carré s'il jouait en (x, y)
+function menaces(x, y, j) {
+  grille[y][x] = j;
+  const cases = new Set();
+  for (const c of carresAutour(x, y)) {
+    const vides = c.filter(([a, b]) => grille[b][a] === -1);
+    if (vides.length === 1 && c.filter(([a, b]) => grille[b][a] === j).length === 3) cases.add(vides[0].join());
+  }
+  grille[y][x] = -1;
+  return cases.size;
+}
+
+// Intérêt de la case (x, y) pour le joueur moi
+function valeur(x, y, moi) {
+  const lui = 1 - moi;
+  let v = 0;
+  for (const c of carresAutour(x, y)) {
+    const a1 = c.filter(([a, b]) => grille[b][a] === moi).length;
+    const a2 = c.filter(([a, b]) => grille[b][a] === lui).length;
+    if (a2 === 0) v += [1, 4, 15, 1000][a1];        // construire ou marquer
+    else if (a1 === 0) v += [0, 3, 10, 500][a2];    // gêner ou bloquer
+  }
+  if (menaces(x, y, moi) >= 2) v += 200;
+  if (menaces(x, y, lui) >= 2) v += 120;
+  return v;
+}
+
+function casesNotees(j) {
+  const l = [];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    if (grille[y][x] === -1) l.push({x, y, v: valeur(x, y, j) + Math.random()});
+  }
+  return l.sort((a, b) => b.v - a.v);
+}
+
+function coupOrdi() {
+  const l = casesNotees(1);
+  if (!l.length) return;
+  let choix = l[0];
+  if (niveau === 1 && Math.random() < 0.6) {
+    // Facile : souvent un coup au hasard parmi les assez bons, ou n'importe lequel
+    choix = l[Math.floor(Math.random() * Math.min(l.length, 12))];
+  } else if (niveau === 3 && choix.v < 1000) {
+    // Difficile : regarde ta meilleure réponse à ses 8 meilleurs coups
+    let best = -Infinity;
+    for (const c of l.slice(0, 8)) {
+      grille[c.y][c.x] = 1;
+      const reponse = casesNotees(0)[0];
+      grille[c.y][c.x] = -1;
+      const note = c.v - 0.6 * (reponse ? reponse.v : 0);
+      if (note > best) { best = note; choix = c; }
+    }
+  }
+  ordiJoue = false;
+  jouerCoup(choix.x, choix.y);
+}
+
+// Annule le dernier coup (contre l'ordi : ton dernier coup et sa réponse)
+function annuler() {
+  if (!coups.some(c => !modeIA || c[2] === 0)) return;
+  if (gagnant >= 0) victoires[gagnant]--;
+  const garder = coups.slice();
+  let retire = garder.pop();
+  while (modeIA && retire[2] !== 0) retire = garder.pop();
+  init();
+  clearTimeout(minuteur);
+  ordiJoue = false;
+  for (const [x, y, j] of garder) { grille[y][x] = j; marquer(x, y, j); }
+  coups = garder;
+  joueur = retire[2];
+  dessiner();
+}
+
+canvas.addEventListener('click', (e) => {
+  if (fini || ordiJoue) return;
+  if (role !== null && (!connecte() || joueur !== role)) return;
+  const r = canvas.getBoundingClientRect();
+  const echelle = canvas.width / r.width;
+  const mx = (e.clientX - r.left) * echelle;
+  const my = (e.clientY - r.top) * echelle;
+  const x = Math.round((mx - marge) / pas);
+  const y = Math.round((my - marge) / pas);
+  if (x < 0 || y < 0 || x >= N || y >= N) return;
+  const cx = marge + x * pas, cy = marge + y * pas;
+  if (Math.hypot(mx - cx, my - cy) > Math.max(pas * 0.45, 12)) return;
+  if (grille[y][x] !== -1) return;
+  if (role !== null) conn.send({t: 'coup', partie, x, y});
+  jouerCoup(x, y);
+});
+
+function dessiner() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const rayonPoint = Math.max(pas * 0.15, 4);
+  const rayonVide = Math.max(pas * 0.07, 2);
+
+  for (const c of carres) {
+    ctx.beginPath();
+    c.pts.forEach(([x, y], i) => {
+      const px = marge + x * pas, py = marge + y * pas;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    ctx.fillStyle = COULEURS[c.j] + (eclat.includes(c.pts) ? 'aa' : grands ? '18' : '33');
+    ctx.fill();
+    ctx.strokeStyle = COULEURS[c.j];
+    ctx.lineWidth = Math.max(pas * 0.04, 1.5);
+    ctx.stroke();
+  }
+
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const px = marge + x * pas, py = marge + y * pas;
+      ctx.beginPath();
+      if (grille[y][x] === -1) {
+        ctx.arc(px, py, rayonVide, 0, Math.PI * 2);
+        ctx.fillStyle = '#bbb';
+      } else {
+        ctx.arc(px, py, rayonPoint, 0, Math.PI * 2);
+        ctx.fillStyle = COULEURS[grille[y][x]];
+      }
+      ctx.fill();
+    }
+  }
+
+  if (coups.length) {
+    const [x, y] = coups[coups.length - 1];
+    ctx.beginPath();
+    ctx.arc(marge + x * pas, marge + y * pas, rayonPoint + Math.max(pas * 0.08, 3), 0, Math.PI * 2);
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+  document.getElementById('annuler').disabled = role !== null || coups.length === 0;
+
+  const nom2 = modeIA ? 'Ordi' : 'Bleu';
+  document.getElementById('victoires').textContent = 'Victoires : Rouge ' + victoires[0] + ', ' + nom2 + ' ' + victoires[1];
+  document.getElementById('scores').innerHTML =
+    '<span class="j1">Rouge : ' + scores[0] + '</span> &nbsp;|&nbsp; <span class="j2">' + nom2 + ' : ' + scores[1] + '</span>';
+
+  const t = document.getElementById('tour');
+  if (fini) {
+    if (scores[0] === scores[1]) t.textContent = 'Égalité !';
+    else {
+      const g = scores[0] > scores[1] ? 0 : 1;
+      t.innerHTML = '<span class="j' + (g + 1) + '">' + (g === 1 ? nom2 : NOMS[g]) + ' gagne !</span>';
+    }
+  } else {
+    const n = joueur === 1 ? nom2 : NOMS[joueur];
+    t.innerHTML = 'Au tour de <span class="j' + (joueur + 1) + '">' + n + '</span>';
+  }
+}
+
+document.getElementById('btn2').addEventListener('click', () => {
+  quitter();
+  modeIA = false;
+  victoires = [0, 0]; premier = 0;
+  document.getElementById('btn2').classList.add('actif');
+  document.getElementById('btnIA').classList.remove('actif');
+  init();
+});
+document.getElementById('btnIA').addEventListener('click', () => {
+  quitter();
+  modeIA = true;
+  victoires = [0, 0]; premier = 0;
+  document.getElementById('btnIA').classList.add('actif');
+  document.getElementById('btn2').classList.remove('actif');
+  init();
+});
+document.querySelectorAll('.taille').forEach(b => {
+  b.addEventListener('click', () => {
+    N = parseInt(b.dataset.n);
+    victoires = [0, 0]; premier = 0;
+    document.querySelectorAll('.taille').forEach(x => x.classList.remove('actif'));
+    b.classList.add('actif');
+    init();
+  });
+});
+document.getElementById('annuler').addEventListener('click', annuler);
+el('creer').addEventListener('click', () => enLigne(true));
+el('rejoindre').addEventListener('click', () => enLigne(false));
+document.getElementById('rejouer').addEventListener('click', () => {
+  if (fini) premier = 1 - premier;  // on alterne après une partie terminée
+  init();
+});
+for (const id of ['niveau', 'objectif', 'grands']) {
+  document.getElementById(id).addEventListener('change', () => {
+    niveau = Number(document.getElementById('niveau').value);
+    objectif = Number(document.getElementById('objectif').value);
+    grands = document.getElementById('grands').checked;
+    victoires = [0, 0]; premier = 0;
+    init();
+  });
+}
+init();
+</script>
+</body>
+</html>
